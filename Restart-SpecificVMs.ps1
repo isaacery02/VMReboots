@@ -73,6 +73,44 @@ function Parse-VMEntry {
     return @{ Name = $parts[0].Trim(); ResourceGroupName = $parts[1].Trim() }
 }
 
+# Direct .PowerState property (newer Az.Compute) takes priority over InstanceView parsing
+function Get-VMPowerState {
+    param($VM)
+    if ($VM.PSObject.Properties.Name -contains 'PowerState' -and $VM.PowerState) {
+        return $VM.PowerState
+    }
+    $ps = ($VM.InstanceView.Statuses | Where-Object {
+        $_.Code -like 'PowerState/*' -or $_.Code -match '^PowerState'
+    }).DisplayStatus
+    if (-not $ps) {
+        $ps = ($VM.InstanceView.Statuses | Where-Object {
+            $_.DisplayStatus -match 'running|stopped|deallocat'
+        }).DisplayStatus
+    }
+    if (-not $ps) { $ps = "Unknown" }
+    return $ps
+}
+
+# Bypasses the Az SDK object model, which frequently loses nested InstanceView
+# properties (e.g. Statuses) when serialized across the Automation sandbox boundary.
+function Get-VMPowerStateViaRest {
+    param(
+        [string]$SubscriptionId,
+        [string]$ResourceGroupName,
+        [string]$VMName
+    )
+    $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Compute/virtualMachines/$VMName/instanceView?api-version=2023-09-01"
+    $response = Invoke-AzRestMethod -Path $path -Method GET
+    if ($response.StatusCode -ne 200) {
+        Write-Output "  REST call failed (HTTP $($response.StatusCode)): $($response.Content)"
+        return $null
+    }
+    $content = $response.Content | ConvertFrom-Json
+    $powerStatus = $content.statuses | Where-Object { $_.code -like 'PowerState/*' }
+    if ($powerStatus) { return $powerStatus.displayStatus }
+    return $null
+}
+
 try {
     # Ensures you do not inherit an AzContext in your runbook
     Disable-AzContextAutosave -Scope Process
@@ -102,10 +140,22 @@ try {
 
         Write-Output "Looking up VM: $($parsed.Name) in $($parsed.ResourceGroupName)..."
         try {
-            $vm = Get-AzVM -ResourceGroupName $parsed.ResourceGroupName -Name $parsed.Name -Status -ErrorAction Stop
-            $powerState = ($vm.InstanceView.Statuses | Where-Object Code -like 'PowerState/*').DisplayStatus
-            Write-Output "  Found. PowerState: $powerState"
-            $targetVMs += $vm
+            Get-AzVM -ResourceGroupName $parsed.ResourceGroupName -Name $parsed.Name -ErrorAction Stop | Out-Null
+
+            $powerState = Get-VMPowerStateViaRest -SubscriptionId $ctx.Subscription.Id -ResourceGroupName $parsed.ResourceGroupName -VMName $parsed.Name
+            if (-not $powerState) {
+                # Fall back to SDK-based lookup in case REST call is unavailable
+                $vmWithStatus = Get-AzVM -ResourceGroupName $parsed.ResourceGroupName -Name $parsed.Name -Status -ErrorAction SilentlyContinue
+                if ($vmWithStatus) { $powerState = Get-VMPowerState -VM $vmWithStatus }
+            }
+            if (-not $powerState) { $powerState = "Unknown" }
+
+            Write-Output "  Resolved PowerState: $powerState"
+            $targetVMs += [PSCustomObject]@{
+                Name              = $parsed.Name
+                ResourceGroupName = $parsed.ResourceGroupName
+                PowerState        = $powerState
+            }
         }
         catch {
             Write-Error "  NOT FOUND. Check the VM name and resource group. Error: $_"
@@ -127,19 +177,14 @@ try {
     Write-Output ""
     Write-Output "Target VM summary:"
     $targetVMs | ForEach-Object {
-        $ps = ($_.InstanceView.Statuses | Where-Object Code -like 'PowerState/*').DisplayStatus
-        Write-Output "  - $($_.Name) ($($_.ResourceGroupName)) => $ps"
+        Write-Output "  - $($_.Name) ($($_.ResourceGroupName)) => $($_.PowerState)"
     }
 
     # Filter to only running VMs
-    $runningTargets = $targetVMs | Where-Object {
-        ($_.InstanceView.Statuses | Where-Object Code -like 'PowerState/*').DisplayStatus -eq 'VM running'
-    }
+    $runningTargets = $targetVMs | Where-Object { $_.PowerState -match 'running' }
 
     if ($runningTargets.Count -eq 0) {
-        $states = ($targetVMs | ForEach-Object {
-            ($_.InstanceView.Statuses | Where-Object Code -like 'PowerState/*').DisplayStatus
-        }) -join ', '
+        $states = ($targetVMs | ForEach-Object { $_.PowerState }) -join ', '
         Write-Output "None of the target VMs are running (states: $states). Nothing to restart."
         return
     }
